@@ -19,16 +19,41 @@ and RAG systems.
 - A FastAPI app connected to PostgreSQL
 - `GET /health` says the API is running
 - `GET /ready` says it can reach the database, and returns `503` if it can't
-- A `jobs` table with migrations. The API doesn't use it yet
+- `POST /jobs` submits a job, with an optional idempotency key
+- `GET /jobs/{id}` shows a job's status and result
+
+There's no worker yet, so submitted jobs stay `queued`.
 
 ## Planned
 
-- An API to submit, check, list, and cancel jobs, with idempotency keys
+- Listing and canceling jobs
 - Several workers at once, with no job claimed by two workers at the same time
 - Retries with backoff, and recovery when a worker crashes in the middle of a job
 - Hashed API keys, Prometheus metrics, and JSON logs
 - Real TrustBench evaluations as jobs, and a load test with measured results
 - A low-cost deployment on AWS
+
+## Submitting a job
+
+The only job type so far is `sleep`, which just waits. I'll use it to test the queue before
+adding real evaluations. With the API running (see [Running it locally](#running-it-locally)):
+
+    curl -i http://127.0.0.1:8000/jobs \
+      -H 'Content-Type: application/json' \
+      -H 'Idempotency-Key: my-first-job' \
+      -d '{"job_type": "sleep", "payload": {"seconds": 5}}'
+
+The key makes retries safe. If a request times out, you can't tell if the job was saved, so
+you send it again with the same key:
+
+| Request | Response |
+|---|---|
+| A new key, or no key | `201` with the new job |
+| The same key and the same job | `200` with the first job |
+| The same key and a different job | `409`, because it's probably a bug in the caller |
+
+A unique constraint in PostgreSQL decides which request wins, so this also works when two of
+them arrive at the same moment.
 
 ## The jobs table
 
