@@ -1,0 +1,27 @@
+# PostgreSQL for local development and tests.
+#
+#   docker compose up -d --wait
+
+name: evalrelay
+
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      # Only for local use. The port below is never open to the network.
+      POSTGRES_USER: evalrelay
+      POSTGRES_PASSWORD: evalrelay
+      POSTGRES_DB: evalrelay
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      # Since version 18 the image wants this path, not /var/lib/postgresql/data.
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U evalrelay -d evalrelay"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+volumes:
+  postgres-data:
