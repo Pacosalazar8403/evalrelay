@@ -19,6 +19,7 @@ and RAG systems.
 - A FastAPI app connected to PostgreSQL
 - `GET /health` says the API is running
 - `GET /ready` says it can reach the database, and returns `503` if it can't
+- A `jobs` table with migrations. The API doesn't use it yet
 
 ## Planned
 
@@ -29,13 +30,39 @@ and RAG systems.
 - Real TrustBench evaluations as jobs, and a load test with measured results
 - A low-cost deployment on AWS
 
+## The jobs table
+
+One table holds every job, and it's also the queue. A job is always in one of these states:
+
+| Status | Meaning |
+|---|---|
+| `queued` | waiting for a worker |
+| `running` | a worker has it |
+| `canceling` | someone canceled it while it was running, and the worker still has to stop |
+| `completed` | it finished. A regression found by TrustBench is still `completed`, because finding it was the job |
+| `failed` | it hit an error that a retry wouldn't fix |
+| `dead` | it kept failing until it ran out of attempts |
+| `canceled` | it was canceled |
+
+Some choices I made:
+
+- **The database enforces the rules.** Check constraints reject unknown states and finished
+  jobs without a finish time. The API and the workers will both write to this table, so I
+  don't want to depend on each of them getting it right.
+- **Ids are UUIDv7.** They start with a timestamp, so sorting by id lists jobs by age
+  without another index. This needs PostgreSQL 18.
+- **The queue index only covers queued jobs.** It stays small no matter how many finished
+  jobs pile up.
+
 ## Running it locally
 
-You need [uv](https://docs.astral.sh/uv/) and Docker. This starts PostgreSQL and the API:
+You need [uv](https://docs.astral.sh/uv/) and Docker. This starts PostgreSQL, creates the
+tables, and runs the API:
 
     uv sync --locked
     docker compose up -d --wait
     export EVALRELAY_DATABASE_URL=postgresql+psycopg://evalrelay:evalrelay@127.0.0.1:5432/evalrelay
+    uv run alembic upgrade head
     uv run uvicorn evalrelay.app:app --reload
 
 Then open http://127.0.0.1:8000/docs, or check it from another terminal:
@@ -54,7 +81,9 @@ Install the hooks once with `uv run pre-commit install`. After that, every commi
 ruff, mypy, and a few file checks.
 
 The tests use a real PostgreSQL instead of SQLite or mocks, because the queue will depend
-on PostgreSQL's own locking. Start it first, then run everything:
+on PostgreSQL's own locking. They create their own database, `evalrelay_test`, and drop it
+on every run, so they never touch your development data. Start PostgreSQL first, then run
+everything:
 
     docker compose up -d --wait
     SKIP=no-commit-to-branch uv run pre-commit run --all-files
