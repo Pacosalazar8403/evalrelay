@@ -39,3 +39,12 @@ class JobRead(BaseModel):
     error: str | None
     created_at: datetime
     finished_at: datetime | None
+
+
+class JobList(BaseModel):
+    """One page of jobs, newest first."""
+
+    jobs: list[JobRead]
+    next_before: UUID | None = Field(
+        description="Send this as `before` to get the next page. Null on the last page."
+    )

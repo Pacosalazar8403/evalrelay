@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
 from sqlalchemy import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -14,9 +14,15 @@ from sqlalchemy.orm import Session
 from evalrelay import __version__
 from evalrelay.config import Settings
 from evalrelay.db import make_engine, ping
-from evalrelay.jobs import IdempotencyConflictError, submit_job
-from evalrelay.models import Job
-from evalrelay.schemas import JobCreate, JobRead
+from evalrelay.jobs import (
+    IdempotencyConflictError,
+    JobFinishedError,
+    cancel_job,
+    list_jobs,
+    submit_job,
+)
+from evalrelay.models import Job, JobStatus
+from evalrelay.schemas import JobCreate, JobList, JobRead
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +117,21 @@ def create_job(
     return job
 
 
+@app.get("/jobs")
+def read_jobs(
+    session: Annotated[Session, Depends(get_session)],
+    job_status: Annotated[JobStatus | None, Query(alias="status")] = None,
+    before: Annotated[UUID | None, Query(description="Only jobs older than this one.")] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+) -> JobList:
+    """List jobs, newest first."""
+    jobs, has_more = list_jobs(session, job_status, before, limit)
+    return JobList(
+        jobs=[JobRead.model_validate(job) for job in jobs],
+        next_before=jobs[-1].id if has_more else None,
+    )
+
+
 @app.get(
     "/jobs/{job_id}",
     response_model=JobRead,
@@ -119,6 +140,31 @@ def create_job(
 def read_job(job_id: UUID, session: Annotated[Session, Depends(get_session)]) -> Job:
     """Check a job's status, and its result once it's finished."""
     job = session.get(Job, job_id)
+    if job is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No job has this id.")
+    return job
+
+
+@app.post(
+    "/jobs/{job_id}/cancel",
+    response_model=JobRead,
+    responses={
+        404: {"description": "No job has this id"},
+        409: {"description": "The job already finished"},
+    },
+)
+def request_cancel(job_id: UUID, session: Annotated[Session, Depends(get_session)]) -> Job:
+    """Cancel a job.
+
+    A queued job is `canceled` right away. A running job becomes `canceling`
+    until its worker stops it. Canceling the same job twice is safe.
+    """
+    try:
+        job = cancel_job(session, job_id)
+    except JobFinishedError as error:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="This job already finished."
+        ) from error
     if job is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No job has this id.")
     return job
