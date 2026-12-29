@@ -60,5 +60,8 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked
 
+      - name: Start PostgreSQL
+        run: docker compose up -d --wait
+
       - name: Run tests
         run: uv run pytest -v
