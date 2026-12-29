@@ -21,12 +21,13 @@ and RAG systems.
 - `GET /ready` says it can reach the database, and returns `503` if it can't
 - `POST /jobs` submits a job, with an optional idempotency key
 - `GET /jobs/{id}` shows a job's status and result
+- `GET /jobs` lists jobs, newest first, with an optional `status` filter
+- `POST /jobs/{id}/cancel` cancels a job
 
 There's no worker yet, so submitted jobs stay `queued`.
 
 ## Planned
 
-- Listing and canceling jobs
 - Several workers at once, with no job claimed by two workers at the same time
 - Retries with backoff, and recovery when a worker crashes in the middle of a job
 - Hashed API keys, Prometheus metrics, and JSON logs
@@ -54,6 +55,25 @@ you send it again with the same key:
 
 A unique constraint in PostgreSQL decides which request wins, so this also works when two of
 them arrive at the same moment.
+
+## Listing jobs
+
+    curl 'http://127.0.0.1:8000/jobs?status=queued&limit=20'
+
+The response has a `next_before` id. Send it back as `before` to get the next page. When it's
+`null`, there are no more. I page by id instead of by page number, so new jobs arriving
+between two requests don't shift the pages and make you see a job twice.
+
+## Canceling a job
+
+    curl -X POST http://127.0.0.1:8000/jobs/<id>/cancel
+
+| The job is | What happens |
+|---|---|
+| `queued` | it becomes `canceled` right away |
+| `running` | it becomes `canceling`, and its worker has to stop it |
+| `canceling` or `canceled` | nothing changes, so canceling twice is safe |
+| `completed`, `failed`, or `dead` | `409`, because it already finished |
 
 ## The jobs table
 

@@ -1,15 +1,21 @@
 """Reading and writing jobs."""
 
-from sqlalchemy import select
+from uuid import UUID
+
+from sqlalchemy import case, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
-from evalrelay.models import Job
+from evalrelay.models import Job, JobStatus
 from evalrelay.schemas import JobCreate
 
 
 class IdempotencyConflictError(Exception):
     """The idempotency key was already used for a different job."""
+
+
+class JobFinishedError(Exception):
+    """The job already finished, so it can't be canceled."""
 
 
 def submit_job(
@@ -37,3 +43,44 @@ def submit_job(
     if any(getattr(existing, name) != value for name, value in values.items()):
         raise IdempotencyConflictError
     return existing, False
+
+
+def list_jobs(
+    session: Session, status: JobStatus | None, before: UUID | None, limit: int
+) -> tuple[list[Job], bool]:
+    """One page of jobs, newest first. The second value is True if there are more."""
+    query = select(Job).order_by(Job.id.desc())
+    if status is not None:
+        query = query.where(Job.status == status)
+    if before is not None:
+        query = query.where(Job.id < before)
+
+    # One extra row tells us if there's another page, without counting them all.
+    jobs = list(session.scalars(query.limit(limit + 1)))
+    return jobs[:limit], len(jobs) > limit
+
+
+def cancel_job(session: Session, job_id: UUID) -> Job | None:
+    """Cancel a job, or ask its worker to stop. Returns None if there's no such job."""
+    # One statement, so a worker can't take the job between a check and an update.
+    # If a worker is taking it right now, this waits and then sees it as running.
+    job: Job | None = session.scalar(
+        update(Job)
+        .where(Job.id == job_id, Job.status.in_([JobStatus.QUEUED, JobStatus.RUNNING]))
+        .values(
+            status=case(
+                (Job.status == JobStatus.QUEUED, JobStatus.CANCELED), else_=JobStatus.CANCELING
+            ),
+            finished_at=case((Job.status == JobStatus.QUEUED, func.now())),
+        )
+        .returning(Job)
+    )
+    session.commit()
+    if job is not None:
+        return job
+
+    job = session.get(Job, job_id)
+    # Canceling twice is fine. The caller gets what they asked for.
+    if job is None or job.status in (JobStatus.CANCELING, JobStatus.CANCELED):
+        return job
+    raise JobFinishedError
