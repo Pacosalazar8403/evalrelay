@@ -2,12 +2,30 @@
 
 from uuid import UUID
 
-from sqlalchemy import case, func, select, update
+from sqlalchemy import case, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from evalrelay.models import Job, JobStatus
 from evalrelay.schemas import JobCreate
+
+# FOR UPDATE locks the job this worker picked. SKIP LOCKED makes the others move on to the
+# next one instead of waiting for it.
+#
+# This is plain SQL so 'queued' is part of the query. As a parameter, PostgreSQL couldn't
+# always tell that the partial index applies.
+CLAIM_NEXT_JOB = """
+    UPDATE jobs
+    SET status = 'running', worker_id = :worker_id, started_at = now()
+    WHERE id = (
+        SELECT id FROM jobs
+        WHERE status = 'queued'
+        ORDER BY priority DESC, created_at
+        LIMIT 1
+        FOR UPDATE SKIP LOCKED
+    )
+    RETURNING *
+"""
 
 
 class IdempotencyConflictError(Exception):
@@ -84,3 +102,13 @@ def cancel_job(session: Session, job_id: UUID) -> Job | None:
     if job is None or job.status in (JobStatus.CANCELING, JobStatus.CANCELED):
         return job
     raise JobFinishedError
+
+
+def claim_job(session: Session, worker_id: UUID) -> Job | None:
+    """Take the next job from the queue. Returns None if there's nothing to do."""
+    statement = select(Job).from_statement(text(CLAIM_NEXT_JOB))
+    job: Job | None = session.scalar(statement, {"worker_id": worker_id})
+    # Commit right away. Holding the lock while the job runs would mean a transaction
+    # that stays open for minutes.
+    session.commit()
+    return job

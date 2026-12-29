@@ -24,11 +24,12 @@ and RAG systems.
 - `GET /jobs` lists jobs, newest first, with an optional `status` filter
 - `POST /jobs/{id}/cancel` cancels a job
 
-There's no worker yet, so submitted jobs stay `queued`.
+The query that hands jobs to workers is done too. The worker that runs them comes next, so
+for now submitted jobs stay `queued`.
 
 ## Planned
 
-- Several workers at once, with no job claimed by two workers at the same time
+- A worker that runs jobs in the background, with several running at once
 - Retries with backoff, and recovery when a worker crashes in the middle of a job
 - Hashed API keys, Prometheus metrics, and JSON logs
 - Real TrustBench evaluations as jobs, and a load test with measured results
@@ -74,6 +75,29 @@ between two requests don't shift the pages and make you see a job twice.
 | `running` | it becomes `canceling`, and its worker has to stop it |
 | `canceling` or `canceled` | nothing changes, so canceling twice is safe |
 | `completed`, `failed`, or `dead` | `409`, because it already finished |
+
+## How workers take jobs
+
+Several workers will ask for the next job at the same time, and no two can get the same one.
+PostgreSQL handles this with one query:
+
+    UPDATE jobs
+    SET status = 'running', worker_id = :worker_id, started_at = now()
+    WHERE id = (
+        SELECT id FROM jobs
+        WHERE status = 'queued'
+        ORDER BY priority DESC, created_at
+        LIMIT 1
+        FOR UPDATE SKIP LOCKED
+    )
+    RETURNING *
+
+- `FOR UPDATE` locks the job, so no other worker can take it.
+- `SKIP LOCKED` makes other workers skip a locked job and take the next one. Without it,
+  they'd all line up behind the same job.
+- The lock only lasts for this query. After that, `status` is what says the job is taken.
+
+A test starts 8 workers on 200 jobs and checks that every job is taken exactly once.
 
 ## The jobs table
 
